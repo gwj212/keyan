@@ -1,0 +1,40 @@
+{
+  "stage_name": "uco3d_teacher_local_surface_autoencoder300_v2",
+  "seed": 20261126,
+  "maximum_steps": 5000,
+  "minimum_steps": 2000,
+  "validation_every": 250,
+  "checkpoint_every": 250,
+  "early_stop_patience": 8,
+  "early_stop_min_delta": 0.002,
+
+  "groups": 1024,
+  "slots_per_group": 8,
+  "model_dim": 128,
+  "heads": 8,
+  "depth": 4,
+
+  "batch_size": 2,
+  "learning_rate": 0.0002,
+  "minimum_learning_rate": 0.000005,
+  "warmup_steps": 300,
+  "weight_decay": 0.01,
+  "gradient_clip": 1.0,
+
+  "sinkhorn_epsilon": 0.02,
+  "sinkhorn_iterations": 6,
+  "geometry_weight": 1.0,
+  "scale_weight": 0.08,
+  "opacity_weight": 0.12,
+  "color_weight": 0.12,
+  "quaternion_weight": 0.03,
+
+  "render_every": 8,
+  "render_size": 96,
+  "render_rgb_weight": 0.08,
+  "render_alpha_weight": 0.08,
+  "render_dice_weight": 0.20,
+  "render_area_weight": 0.03,
+
+  "protocol_note": "Practical P0-v2 representation gate. A deterministic FPS partition creates 1024 explicit Teacher surface centres and eight local splats per token. One decoded splat is exactly anchored at every centre; seven bounded slots reconstruct the local chart. A 4-layer 128-d Point-MAE-style token Transformer models global context. Local differentiable Sinkhorn geometry/attribute matching and fully differentiable foreground-normalized multi-view RGB/alpha Dice/area rendering replace global free queries, whole-canvas losses and detached render geometry. Uses exactly the same 300 train/30 internal-validation objects selected by v1. No blind/test access. Completion is prohibited unless held-out silhouette/topology passes."
+}

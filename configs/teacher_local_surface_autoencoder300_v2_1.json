@@ -1,0 +1,47 @@
+{
+  "stage_name": "uco3d_teacher_local_surface_autoencoder300_v2_1",
+  "architecture_version": "v2_local_cross_attention",
+  "seed": 20261126,
+  "maximum_steps": 6000,
+  "minimum_steps": 3000,
+  "validation_every": 250,
+  "checkpoint_every": 250,
+  "early_stop_patience": 10,
+  "early_stop_min_delta": 0.001,
+
+  "groups": 1024,
+  "slots_per_group": 8,
+  "model_dim": 128,
+  "heads": 8,
+  "depth": 4,
+
+  "batch_size": 2,
+  "learning_rate": 0.0002,
+  "minimum_learning_rate": 0.000005,
+  "warmup_steps": 300,
+  "weight_decay": 0.01,
+  "gradient_clip": 1.0,
+
+  "sinkhorn_epsilon": 0.015,
+  "sinkhorn_iterations": 8,
+  "geometry_weight": 1.0,
+  "scale_weight": 0.12,
+  "opacity_weight": 0.18,
+  "color_weight": 0.20,
+  "quaternion_weight": 0.05,
+
+  "render_every": 4,
+  "render_size": 96,
+  "render_rgb_weight": 0.16,
+  "render_alpha_weight": 0.08,
+  "render_dice_weight": 0.20,
+  "render_area_weight": 0.03,
+
+  "selection_scale_weight": 0.02,
+  "selection_opacity_weight": 0.10,
+  "selection_color_weight": 0.15,
+  "selection_quaternion_weight": 0.02,
+  "selection_render_rgb_weight": 0.30,
+
+  "protocol_note": "P0-v2.1 local slot correspondence gate. Same fixed 300 train and 30 internal-validation objects as v1/v2. Each of the eight decoder slots cross-attends to the eight local Teacher splats. Geometry and attribute heads are separated; stronger attribute and object-normalized six-view render losses are used. Checkpoint selection now includes geometry, silhouette, attributes and object RGB instead of silhouette alone. No blind/test access."
+}

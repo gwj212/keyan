@@ -1,0 +1,10 @@
+{
+  "fixed_radial_min": 0.65,
+  "fixed_radial_max": 1.10,
+  "adaptive_radial_min": 0.03,
+  "adaptive_radial_max": 3.00,
+  "local_bound": 0.25,
+  "coverage_thresholds": [0.05, 0.10],
+  "gauge_candidates": ["median", "p75", "p90", "sqrt_p75_p90"],
+  "note": "All candidate gauges use only VGGT-predicted foreground support. Teacher complements are evaluation targets only."
+}

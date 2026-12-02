@@ -1,0 +1,12 @@
+{
+  "base_config": "joint_image_completion7700_teacher_residual_v13.json",
+  "stage_name": "uco3d_joint_image_completion300_teacher_residual_hot_v13",
+  "protocol_name": "uco3d_vggt_teacher_residual_b5_matched300_hot_v13",
+  "train_scenes": 300,
+  "validation_scenes": 30,
+  "steps": 3000,
+  "checkpoint_every": 100,
+  "structure_curriculum_steps": 1500,
+  "load_field_from_initial_decoder": true,
+  "protocol_note": "Matched 300-scene hot-start arm. Unified decoder and completion field load the completed v12 checkpoint, then exactly the same missing-structure modules, data rows, sampling, losses and steps as the cold arm are trained. Internal validation only; blind/test is never accessed."
+}

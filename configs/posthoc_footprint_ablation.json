@@ -1,0 +1,21 @@
+{
+  "seed": 20261102,
+  "render_size": 192,
+  "validation_scenes": 8,
+  "mvgen_steps": 12,
+  "mvgen_cfg": 2.0,
+  "variants": [
+    {"name": "p0d_raw", "silhouette_margin_px": 0, "scale_cap_ratio": null},
+    {"name": "margin2_cap0040", "silhouette_margin_px": 2, "scale_cap_ratio": 0.04},
+    {"name": "margin4_cap0030", "silhouette_margin_px": 4, "scale_cap_ratio": 0.03},
+    {"name": "margin6_cap0025", "silhouette_margin_px": 6, "scale_cap_ratio": 0.025},
+    {"name": "margin8_cap0020", "silhouette_margin_px": 8, "scale_cap_ratio": 0.02},
+    {"name": "margin12_cap0015", "silhouette_margin_px": 12, "scale_cap_ratio": 0.015}
+  ],
+  "acceptance": {
+    "target_full_psnr_delta_min": 0.0,
+    "condition_full_psnr_delta_min": 0.0,
+    "target_object_psnr_delta_min": 0.02,
+    "condition_object_psnr_delta_min": -0.01
+  }
+}

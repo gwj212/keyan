@@ -1,0 +1,13 @@
+{
+  "seed": 20261102,
+  "steps": 32,
+  "train_scenes": 16,
+  "validation_scenes": 8,
+  "query_dim": 128,
+  "query_count": 2048,
+  "learning_rate": 0.0003,
+  "render_size": 192,
+  "projected_soft_visibility_gate": true,
+  "unobserved_hemisphere_gate": false,
+  "protocol_note": "P0d: local camera-projected soft missingness from VGGT depth/confidence and oracle foreground support"
+}

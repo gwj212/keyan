@@ -1,0 +1,1122 @@
+diff --git a/vggt/heads/camera_head.py b/vggt/heads/camera_head.py
+index 4d1ffb5..e3b828a 100644
+--- a/vggt/heads/camera_head.py
++++ b/vggt/heads/camera_head.py
+@@ -10,6 +10,7 @@ import numpy as np
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
++from torch.utils.checkpoint import checkpoint
+ 
+ from vggt.layers import Mlp
+ from vggt.layers.block import Block
+@@ -123,7 +124,15 @@ class CameraHead(nn.Module):
+             pose_tokens_modulated = gate_msa * modulate(self.adaln_norm(pose_tokens), shift_msa, scale_msa)
+             pose_tokens_modulated = pose_tokens_modulated + pose_tokens
+ 
+-            pose_tokens_modulated = self.trunk(pose_tokens_modulated)
++            # The camera trunk is the largest prediction head.  Stage-2 may
++            # explicitly enable activation checkpointing while fine-tuning it
++            # on several views; frozen/inference behavior remains unchanged.
++            if self.training and getattr(self, "_grad_checkpoint", False):
++                pose_tokens_modulated = checkpoint(
++                    self.trunk, pose_tokens_modulated, use_reentrant=False
++                )
++            else:
++                pose_tokens_modulated = self.trunk(pose_tokens_modulated)
+             # Compute the delta update for the pose encoding.
+             pred_pose_enc_delta = self.pose_branch(self.trunk_norm(pose_tokens_modulated))
+ 
+diff --git a/vggt/heads/gaussian_head.py b/vggt/heads/gaussian_head.py
+index 9a4d8d2..85bda86 100644
+--- a/vggt/heads/gaussian_head.py
++++ b/vggt/heads/gaussian_head.py
+@@ -1,3 +1,19 @@
++# vggt/heads/gaussian_head.py  — v16 (v15 + ColorHead 可学性修复)
++#
++# 相对 v15 的唯一改动:
++#   ★ ColorHead 最后一层不再 zero init, 改为极小随机(std=1e-3)。
++#     原因: zero init 让 delta 初期严格=0, 起步梯度极弱, 实测 color_delta_norm 长期
++#     卡在 ~0.01(几乎没学)。改极小随机后: 初期 color≈input(delta~1e-3 可忽略), 但
++#     color head 一开始就有可观梯度, 能真正学起来。
++#
++#   ⚠ 注意(续训场景): 若从 ckpt resume, color_head 权重由 ckpt 覆盖, 本 init 改动不生效;
++#     此时让颜色学起来的真正杠杆是训练脚本里的 COLOR_LR_MULTIPLIER(调大), 或在 load
++#     之后手动重置 color_head(见训练脚本说明)。本改动主要利好"从头/重置训练 color"。
++#
++#   ★ 定位: 颜色只值 +3.65dB(color_refit 实测)且对重建/新视角(heldout)零贡献,
++#     所以这是次要项, 主路径是 vggt.py 里解开几何。
++#
++# 其余与 v15 完全一致。
+ 
+ import torch
+ import torch.nn as nn
+@@ -7,7 +23,7 @@ from typing import Dict
+ 
+ 
+ class ResidualBlock(nn.Module):
+-    """Residual conv block with GroupNorm + GELU."""
++    """带 GroupNorm + GELU 的残差卷积块"""
+     def __init__(self, channels: int):
+         super().__init__()
+         self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=False)
+@@ -24,7 +40,7 @@ class ResidualBlock(nn.Module):
+ 
+ 
+ class AttributeHead(nn.Module):
+-    """Independent attribute head: two 1x1 convs (in -> mid -> out_dim)."""
++    """独立的属性预测头: 2层 1x1 conv (in→mid→out_dim)"""
+     def __init__(self, in_channels: int, out_dim: int, mid_channels: int = 64):
+         super().__init__()
+         self.net = nn.Sequential(
+@@ -38,18 +54,18 @@ class AttributeHead(nn.Module):
+ 
+ 
+ # ============================================================
+-# ColorHead
++# ColorHead (v16: 极小随机 init)
+ # ============================================================
+ 
+-
++# ★ v16: color head 最后一层的 init std。1e-3 足够小, 初期 color≈input;
++#   但比 0 有梯度, 能学起来。
+ COLOR_HEAD_INIT_STD = 1e-3
+ 
+ 
+ class ColorHead(nn.Module):
+-    """Residual color head: color = sigmoid(logit(input_rgb) + delta).
+-
+-    The last layer uses a tiny-random weight (std=1e-3) and zero bias, so the
+-    residual delta starts ~0 but still has gradient.
++    """
++    残差 color head, 输出 color = sigmoid(logit(input_rgb) + delta).
++      - v16: 最后一层 weight 用极小随机(std=1e-3), bias=0 → 初期 delta≈0 但有梯度。
+     """
+     def __init__(self, in_channels: int, mid_channels: int = 64):
+         super().__init__()
+@@ -58,6 +74,7 @@ class ColorHead(nn.Module):
+             nn.GELU(),
+             nn.Conv2d(mid_channels, 3, 1, bias=True),
+         )
++        # ★ v16: 极小随机 init (取代 zero init), 让 color 一开始就有梯度
+         nn.init.normal_(self.head[-1].weight, std=COLOR_HEAD_INIT_STD)
+         nn.init.zeros_(self.head[-1].bias)
+ 
+@@ -71,7 +88,7 @@ class ColorHead(nn.Module):
+ 
+ 
+ class GaussianHead(nn.Module):
+-    """Predict per-pixel 3D Gaussian attributes from DPT feature_only output."""
++    """从 DPT feature_only 输出预测每像素 3D Gaussian 属性。(接口与 v15 一致)"""
+ 
+     def __init__(
+         self,
+@@ -123,7 +140,7 @@ class GaussianHead(nn.Module):
+         self._init_weights()
+ 
+     def _init_weights(self):
+-        """Careful init so the output is reasonable at the start of training."""
++        """精心初始化，确保训练初期输出合理"""
+         last_conv = self.xyz_head.net[-1]
+         nn.init.zeros_(last_conv.weight)
+         nn.init.zeros_(last_conv.bias)
+@@ -141,14 +158,15 @@ class GaussianHead(nn.Module):
+         nn.init.zeros_(last_conv.weight)
+         nn.init.constant_(last_conv.bias, 2.0)
+ 
++        # ★ v16: ColorHead 改极小随机(取代 zero init)
+         if self.color_head is not None:
+             nn.init.normal_(self.color_head.head[-1].weight, std=COLOR_HEAD_INIT_STD)
+             nn.init.zeros_(self.color_head.head[-1].bias)
+ 
+     def enable_color_head_after_init(self, device=None, dtype=None):
+-        """Enable the color head after the model is built (e.g. after from_pretrained)."""
++        """在模型已创建后动态启用 color head (用于 from_pretrained 后再启用)。"""
+         if self.color_head is not None:
+-            print("[GaussianHead] color_head already exists, skip enable")
++            print("[GaussianHead] color_head 已存在, skip enable")
+             return
+ 
+         if device is None:
+@@ -162,22 +180,22 @@ class GaussianHead(nn.Module):
+         ).to(device=device, dtype=dtype)
+         self.enable_color_head = True
+ 
++        # ★ v16: 极小随机 init (取代 zero init)
+         nn.init.normal_(self.color_head.head[-1].weight, std=COLOR_HEAD_INIT_STD)
+         nn.init.zeros_(self.color_head.head[-1].bias)
+ 
+         n_params = sum(p.numel() for p in self.color_head.parameters())
+-        print(f"[GaussianHead] ColorHead enabled ({n_params:,} params, "
++        print(f"[GaussianHead] ✓ ColorHead 已启用 ({n_params:,} params, "
+               f"std={COLOR_HEAD_INIT_STD} init)")
+ 
+     def reset_color_head(self):
+-        """Reset the color head's last layer (useful when resuming a run whose
+-        color_head has stopped learning)."""
++        """★ v16 新增: 续训时若想让卡住的 color_head 重新开始学, 调它重置最后一层。"""
+         if self.color_head is None:
+-            print("[GaussianHead] no color_head to reset")
++            print("[GaussianHead] 无 color_head 可重置")
+             return
+         nn.init.normal_(self.color_head.head[-1].weight, std=COLOR_HEAD_INIT_STD)
+         nn.init.zeros_(self.color_head.head[-1].bias)
+-        print(f"[GaussianHead] color_head last layer reset (std={COLOR_HEAD_INIT_STD})")
++        print(f"[GaussianHead] ✓ color_head 末层已重置 (std={COLOR_HEAD_INIT_STD})")
+ 
+     def _trunk(self, dpt_feat_chunk, xyz_base_chunk_chw):
+         xyz_proj = self.xyz_proj(xyz_base_chunk_chw)
+@@ -208,7 +226,11 @@ class GaussianHead(nn.Module):
+         )
+         input_images_flat = input_images.reshape(B * S, 3, H, W)
+ 
+-        if self.training and self.frames_chunk_size > 0:
++        # The head is view-independent and uses GroupNorm, so view chunking is
++        # exactly equivalent in both train and eval modes.  Restricting this
++        # to ``self.training`` made a frozen head process all K views at once
++        # and caused avoidable OOMs for wide K=8 inputs.
++        if self.frames_chunk_size > 0:
+             chunk = min(self.frames_chunk_size, B * S)
+         else:
+             chunk = B * S
+@@ -292,4 +314,4 @@ class GaussianHead(nn.Module):
+             'opacity':  opacity,
+             'color':    color,
+             'color_delta_norm': avg_delta_abs,
+-        }
+\ No newline at end of file
++        }
+diff --git a/vggt/losses/dedup_mask.py b/vggt/losses/dedup_mask.py
+index 21afc22..4e23e3b 100644
+--- a/vggt/losses/dedup_mask.py
++++ b/vggt/losses/dedup_mask.py
+@@ -1,3 +1,19 @@
++# vggt/losses/dedup_mask.py
++# ============================================================
++# Per-pixel surface/fog mask, 用于 opacity 监督
++#
++# 两种实现:
++#   compute_dedup_mask_image_domain  (★ 推荐, 速度快, 用 depth_conf 排序)
++#   compute_dedup_mask_voxel         (慢, O(M²) KNN, 不适合 1M+ 点)
++#
++# 改动 v2.1 (相对 v2):
++#   1. image_domain 的 depth_rel_tol 默认放宽 0.10 → 0.20,
++#      让更多投影对齐到位置进入 conf 竞争 (减少误判遮挡)。
++#   2. voxel 的 knn_k 默认 16 → 8, query_chunk 256 → 512,
++#      速度提升一倍 (法线估计粗一点可接受)。
++#   3. 文档警告: voxel 方案在 M > 5e5 时不适合训练循环.
++# ============================================================
++
+ import torch
+ import torch.nn.functional as F
+ 
+@@ -10,20 +26,19 @@ def compute_dedup_mask_image_domain(
+     intrinsics,        # (B, S, 3, 3)
+     H, W,
+     z_near=0.05,
+-    depth_rel_tol=0.20,
++    depth_rel_tol=0.20,      # ★ v2.1: 0.10 → 0.20, 更宽容
+     fallback_max_ratio=0.80,
+     verbose=False,
+ ):
+-    """Image-domain representative assignment.
+-
+-    For each source pixel's world point P, project it into every observer
+-    frame. If it is in-FOV, not occluded, and the observer has higher depth
+-    confidence, the source pixel yields (mask=0).
++    """
++    图像域代表性分配:
++      对每个 src 像素的世界点 P, 投到每个 obs 帧:
++        in_fov & not_occluded & (obs.conf > src.conf) → src 让位
+ 
+-    Fallback: if the kept ratio exceeds fallback_max_ratio the mask degrades
+-    to all-keep (letting the balance loss take over).
++    Fallback:
++      mask 比例 > fallback_max_ratio → 退化为全保留 (让 balance loss 接管)
+ 
+-    Speed: ~50-100 ms / batch for S=5, H=W=518.
++    速度: ~50-100ms / batch, S=5, H=W=518
+     """
+     B, S, _, _, _ = xyz_base.shape
+     device = xyz_base.device
+@@ -83,13 +98,14 @@ def compute_dedup_mask_image_domain(
+ 
+             mask[:, s].view(B, H * W)[src_loses] = 0.0
+ 
+-    # Fallback: if the kept ratio is too high, keep everything.
++    # Fallback: mask 比例过高 → 退化为全保留
+     for b in range(B):
+         ratio = mask[b].mean()
+         if ratio > fallback_max_ratio:
+             if verbose:
+                 print(f"  [image-mask fallback] batch {b}: "
+-                      f"ratio={ratio*100:.1f}% > {fallback_max_ratio*100:.0f}%, keep all")
++                      f"ratio={ratio*100:.1f}% > {fallback_max_ratio*100:.0f}%, "
++                      f"退化为全保留")
+             mask[b] = 1.0
+ 
+     return mask
+@@ -101,16 +117,17 @@ def compute_dedup_mask_voxel(
+     depth_conf,
+     voxel_size=0.02,
+     normal_voxel_ratio=3.0,
+-    knn_k=8,
+-    query_chunk=512,
++    knn_k=8,                # ★ v2.1: 16 → 8
++    query_chunk=512,        # ★ v2.1: 256 → 512
+     fallback_min_ratio=0.15,
+     verbose=False,
+ ):
+-    """Voxel method: normal-aligned anisotropic voxels + argmax(conf) per voxel.
++    """
++    Voxel 方案: 法线方向各向异性体素 + 同体素 argmax(conf).
+ 
+-    WARNING: KNN complexity is O(M^2), M = S*H*W. For M ~ 1.34M (S=5,
+-    H=W=518) a single mask takes 30-60 s, unusable in a training loop.
+-    For offline diagnostics / small-scale experiments only.
++    ⚠️ 警告: KNN 复杂度 O(M²), M = S*H*W.
++    M ≈ 1.34M (S=5, H=W=518) 时, 单次 mask 耗时 30-60 秒,
++    训练循环里不可用. 仅作离线诊断 / 小规模实验用.
+     """
+     B, S, H, W, _ = xyz_base.shape
+     device = xyz_base.device
+@@ -172,7 +189,8 @@ def compute_dedup_mask_voxel(
+         if ratio < fallback_min_ratio:
+             if verbose:
+                 print(f"  [voxel-mask fallback] batch {b}: "
+-                      f"ratio={ratio*100:.1f}% < {fallback_min_ratio*100:.0f}%, keep all")
++                      f"ratio={ratio*100:.1f}% < {fallback_min_ratio*100:.0f}%, "
++                      f"退化为全保留")
+             result[b] = 1.0
+ 
+     return result
+@@ -181,7 +199,7 @@ def compute_dedup_mask_voxel(
+ def compute_dedup_mask(method, xyz_base, depth_conf,
+                        extrinsics=None, intrinsics=None,
+                        H=None, W=None, verbose=False, **kwargs):
+-    """Unified entry point."""
++    """统一入口."""
+     if method == 'image':
+         return compute_dedup_mask_image_domain(
+             xyz_base, depth_conf, extrinsics, intrinsics, H, W,
+diff --git a/vggt/losses/gaussian_loss.py b/vggt/losses/gaussian_loss.py
+index 27b1e4f..e03fbe8 100644
+--- a/vggt/losses/gaussian_loss.py
++++ b/vggt/losses/gaussian_loss.py
+@@ -1,8 +1,8 @@
+-# vggt/losses/gaussian_loss.py
++# vggt/losses/gaussian_lossv5.py
+ # ============================================================
+-# Gaussian losses:
+-#   - opacity loss  = BCE (against dedup mask) + entropy + per-frame balance
+-#   - optional xyz / scale losses (used only when ground-truth is provided)
++# v5 改动 (相对 v4):
++#   ★ opacity_loss 替换为 BCE + entropy + balance (基于 dedup_mask)
++#   ★ 保留 xyz / scale loss
+ # ============================================================
+ 
+ import torch
+@@ -14,7 +14,7 @@ from vggt.losses.dedup_mask import compute_dedup_mask
+ _EPS = 1e-6
+ 
+ 
+-# ─────────── xyz / scale losses ───────────
++# ─────────── 保留的 xyz / scale loss ───────────
+ 
+ def chamfer_distance_loss(pc1, pc2):
+     diff = pc1.unsqueeze(1) - pc2.unsqueeze(0)
+@@ -39,12 +39,12 @@ def scale_loss(pred_scale, gt_scale):
+     return F.l1_loss(pred_log.mean() / std, gt_log.mean() / std)
+ 
+ 
+-# ─────────── opacity loss trio ───────────
++# ─────────── 新 opacity loss 三件套 ───────────
+ 
+ def opacity_bce_loss(pred_opacity, dedup_mask):
+     """
+-    pred_opacity: (B, S, HW, 1) in [0, 1]
+-    dedup_mask:   (B, S, H, W) in {0, 1}
++    pred_opacity: (B, S, HW, 1) ∈ [0,1]
++    dedup_mask:   (B, S, H, W) ∈ {0,1}
+     """
+     B, S, HW, _ = pred_opacity.shape
+     target = dedup_mask.reshape(B, S, HW, 1)
+@@ -60,15 +60,14 @@ def opacity_entropy_loss(pred_opacity):
+ 
+ 
+ def opacity_balance_loss(pred_opacity, k=20.0):
+-    """Prevent one frame from monopolising the surface: balance the per-frame
+-    (soft) surface count across frames."""
++    """防 f0 垄断: per-frame surface count 均衡."""
+     B, S, HW, _ = pred_opacity.shape
+     soft_surf = torch.sigmoid((pred_opacity - 0.5) * k).sum(dim=2).squeeze(-1)
+     target = soft_surf.mean(dim=1, keepdim=True)
+     return ((soft_surf - target) ** 2 / (target.pow(2) + _EPS)).mean()
+ 
+ 
+-# ─────────── combined ───────────
++# ─────────── 综合 ───────────
+ 
+ def gaussian_loss_v5(
+     pred: Dict[str, torch.Tensor],
+@@ -83,17 +82,17 @@ def gaussian_loss_v5(
+ ) -> Dict[str, torch.Tensor]:
+     """
+     Args:
+-        pred:  GaussianHead output {xyz, rotation, scale, opacity, color}
+-        gt:    optional ground-truth (for xyz/scale losses). Opacity uses no GT.
+-        extra_inputs: must contain {xyz_base, depth_conf, extrinsics, intrinsics, H, W}
++        pred: GaussianHead 输出 {xyz, rotation, scale, opacity, color}
++        gt:   旧 GT (用于 xyz/scale loss). opacity 不再用 GT
++        extra_inputs: 必含 {xyz_base, depth_conf, extrinsics, intrinsics, H, W}
+     """
+     assert extra_inputs is not None, \
+-        "extra_inputs required (xyz_base/depth_conf/extr/intr/H/W)"
++        "需要 extra_inputs (xyz_base/depth_conf/extr/intr/H/W)"
+ 
+     losses = {}
+     device = pred['xyz'].device
+ 
+-    # ─── xyz / scale losses (only if GT given) ───
++    # ─── xyz / scale loss (保留) ───
+     if gt is not None and 'xyz' in gt:
+         losses['xyz'] = xyz_loss(pred['xyz'], gt['xyz'])
+     else:
+@@ -104,7 +103,7 @@ def gaussian_loss_v5(
+     else:
+         losses['scale'] = torch.tensor(0.0, device=device)
+ 
+-    # ─── dedup mask ───
++    # ─── 计算 mask ───
+     dedup_mask = compute_dedup_mask(
+         method=dedup_method,
+         xyz_base=extra_inputs['xyz_base'],
+@@ -115,7 +114,7 @@ def gaussian_loss_v5(
+         W=extra_inputs['W'],
+     )
+ 
+-    # ─── opacity trio ───
++    # ─── 三件套 ───
+     losses['opa_bce'] = opacity_bce_loss(pred['opacity'], dedup_mask)
+     losses['opa_entropy'] = opacity_entropy_loss(pred['opacity'])
+     losses['opa_balance'] = opacity_balance_loss(pred['opacity'])
+@@ -127,7 +126,7 @@ def gaussian_loss_v5(
+              + w_opa_balance * losses['opa_balance'])
+     losses['total'] = total
+ 
+-    # ─── monitoring metrics ───
++    # ─── 监控指标 ───
+     with torch.no_grad():
+         losses['mask_mean'] = dedup_mask.mean()
+         per_frame = dedup_mask.mean(dim=(0, 2, 3))  # (S,)
+diff --git a/vggt/losses/xyz_consistency.py b/vggt/losses/xyz_consistency.py
+index f194be4..a4c3209 100644
+--- a/vggt/losses/xyz_consistency.py
++++ b/vggt/losses/xyz_consistency.py
+@@ -1,4 +1,30 @@
+ #!/usr/bin/env python3
++"""
++xyz_consistency.py - 跨帧 xyz 一致性 loss
++
++核心思想:
++    dedup_mask 告诉我们每个像素谁是 winner (mask=1) 谁是 loser (mask=0).
++    Loser 像素的 3D 点应该和它在 winner 帧里的"对应表面"位置一致.
++    我们把 loser 的 xyz 拉向 winner 表面上的对应点 (winner.detach()),
++    单向拉力, 让跨帧 xyz 收敛到统一表面.
++
++设计:
++    1. Winner gradient detach (anchor)
++    2. 对每个 loser 像素, 用其 xyz 投影到所有 winner 帧, 找投影像素的
++       winner xyz 作为目标
++    3. 距离用 L1 / scene_scale (尺度无关)
++    4. mask 全 0 或全 1 的帧跳过
++
++接入:
++    from vggt.losses.xyz_consistency import compute_xyz_consistency_loss
++    l_xyz_cons = compute_xyz_consistency_loss(
++        pred_xyz=predictions['gaussians']['xyz'],  # (B, S, H*W, 3)
++        dedup_mask=dedup_mask,                      # (B, S, H, W)
++        extrinsics=extr,                            # (B, S, 4, 4) or (B, S, 3, 4)
++        intrinsics=intr,                            # (B, S, 3, 3)
++        H=H, W=W,
++    )
++"""
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -53,7 +79,7 @@ def _project_world_to_pixel(xyz_world, extr_4x4, intr_3x3):
+     B, N, _ = xyz_world.shape
+     S = extr_4x4.shape[1]
+ 
+-    # World -> camera. Need homogeneous coords.
++    # World → camera. Need homogeneous coords.
+     xyz_h = torch.cat([xyz_world, torch.ones(B, N, 1, device=xyz_world.device,
+                                              dtype=xyz_world.dtype)], dim=-1)  # (B, N, 4)
+     # (B, S, 4, 4) @ (B, S, 4, N) = (B, S, 4, N), broadcast xyz over S
+@@ -89,8 +115,8 @@ def _grid_sample_xyz(xyz_per_frame, pixel_uv, H, W):
+     N = pixel_uv.shape[2]
+ 
+     # Normalize pixel coords to [-1, 1] for grid_sample
+-    # pixel u in [0, W-1] -> norm_x in [-1, 1]
+-    # pixel v in [0, H-1] -> norm_y in [-1, 1]
++    # pixel u in [0, W-1] → norm_x in [-1, 1]
++    # pixel v in [0, H-1] → norm_y in [-1, 1]
+     u = pixel_uv[..., 0]                                                        # (B, S, N)
+     v = pixel_uv[..., 1]
+     valid_uv = (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)
+@@ -227,7 +253,7 @@ def compute_xyz_consistency_loss(
+             mask_other_b = mask_b[b:b+1, other_indices]                          # (1, S_o, H, W)
+             S_o = len(other_indices)
+             # Gather mask values at (v_int, u_int)
+-            # Flatten: mask_other_b -> (1*S_o, H, W)
++            # Flatten: mask_other_b → (1*S_o, H, W)
+             mask_flat = mask_other_b.reshape(S_o, H, W)
+             v_flat    = v_int.reshape(S_o, Nl)
+             u_flat    = u_int.reshape(S_o, Nl)
+diff --git a/vggt/models/vggt.py b/vggt/models/vggt.py
+index cbf630e..0ca805c 100644
+--- a/vggt/models/vggt.py
++++ b/vggt/models/vggt.py
+@@ -1,3 +1,15 @@
++# vggt/models/vggt.py  — v16 + depth_head 梯度 checkpoint (省显存, 让 5v 深度解冻不 OOM)
++#
++# 相对你给的 v16 唯一改动: depth_head 可训练(Stage-2)时, 对它的前向做梯度 checkpoint,
++#   反向时重算 depth_head 前向以省下它的激活显存(代价≈多一次 depth_head 前向)。
++#   → 让 "特征头 + 深度头同时解冻" 也能在 5 视角跑(否则 OOM, 之前被迫降到 3v)。
++#
++#   ★ 默认关 (VGGT_DEPTH_GRAD_CKPT != '1' 且 model._depth_grad_checkpoint 未设)
++#     → 逐值等价你给的 v16, 不动任何已有实验。
++#   ★ 仅在 self.training 且 depth_head 真可训练时启用 (eval / 冻结时零成本)。
++#   ★ 开启: 启动加环境变量 VGGT_DEPTH_GRAD_CKPT=1 (无需改训练脚本)。
++#
++# 其余与 v16 完全一致。
+ 
+ import os
+ import torch
+@@ -14,7 +26,7 @@ from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+ 
+ 
+ # ============================================================
+-# Torch version of depth -> world unproject
++# Torch 版本的 depth -> world unproject (与 v16 一致)
+ # ============================================================
+ 
+ def unproject_depth_to_world_torch(
+@@ -128,8 +140,8 @@ class VGGT(nn.Module, PyTorchModelHubMixin):
+             self.gaussian_head = None
+ 
+         self._xyz_base_source_logged = False
+-        self._feat_grad_logged = False   
+-        self._depth_ckpt_logged = False   
++        self._feat_grad_logged = False   # ★ v16: 首次 forward 打印一次特征头梯度通路状态
++        self._depth_ckpt_logged = False   # ★ 首次 forward 打印一次 depth checkpoint 状态
+ 
+     def forward(self, images: torch.Tensor, query_points: torch.Tensor = None):
+         if images.dim() == 4:
+@@ -139,17 +151,50 @@ class VGGT(nn.Module, PyTorchModelHubMixin):
+ 
+         B, S, _, H, W = images.shape
+ 
++        # The aggregator and camera head must still see all views jointly, but
++        # the dense prediction heads are view-independent.  Keeping their
++        # frame chunk size configurable lets wide K=8 inputs stream through
++        # Depth/DPT/Gaussian decoding without changing the joint tokens or the
++        # numerical model definition.
++        _dense_frames_chunk_size = int(
++            getattr(self, "_dense_head_frames_chunk_size", 0) or 0
++        )
++        _dense_frames_chunk_size = (
++            min(_dense_frames_chunk_size, S)
++            if _dense_frames_chunk_size > 0
++            else S
++        )
++
+         aggregated_tokens_list, patch_start_idx = self.aggregator(images)
+ 
+         predictions = {}
+ 
++        # Optional read-only feature export for downstream completion datasets.
++        # It is disabled by default, so existing VGGT/3DGS training and inference
++        # keep exactly the same outputs and memory lifetime.
++        if getattr(self, "_return_completion_tokens", False):
++            predictions["completion_tokens"] = aggregated_tokens_list[-1][
++                :, :, patch_start_idx:
++            ].detach()
++
++        def tokens_for(head, detach=False):
++            parameter = next(head.parameters())
++            return [
++                token.detach().to(device=parameter.device, dtype=parameter.dtype)
++                if detach else token.to(device=parameter.device, dtype=parameter.dtype)
++                for token in aggregated_tokens_list
++            ]
++
+         with torch.cuda.amp.autocast(enabled=False):
+             if self.camera_head is not None:
+-                pose_enc_list = self.camera_head(aggregated_tokens_list)
++                pose_enc_list = self.camera_head(tokens_for(self.camera_head))
++                pose_enc_list = [pose.to(images.device) for pose in pose_enc_list]
+                 predictions["pose_enc"] = pose_enc_list[-1]
+                 predictions["pose_enc_list"] = pose_enc_list
+ 
+             if self.depth_head is not None:
++                # ★ depth_head 可训练(Stage-2)时, 做梯度 checkpoint 省激活显存 → 5v 不 OOM。
++                #   默认关(env VGGT_DEPTH_GRAD_CKPT!=1 且未设 _depth_grad_checkpoint)= 逐值等价 v16。
+                 _depth_trainable = (self.training and
+                                     any(p.requires_grad for p in self.depth_head.parameters()))
+                 _use_depth_ckpt = (_depth_trainable and
+@@ -163,57 +208,73 @@ class VGGT(nn.Module, PyTorchModelHubMixin):
+ 
+                 if _use_depth_ckpt:
+                     _psi = patch_start_idx
++                    _depth_tokens = tokens_for(self.depth_head)
+ 
+                     def _run_depth_head(_imgs, *_tokens):
+                         return self.depth_head(list(_tokens), images=_imgs,
+-                                               patch_start_idx=_psi)
++                                               patch_start_idx=_psi,
++                                               frames_chunk_size=_dense_frames_chunk_size)
+ 
+-                 
++                    # use_reentrant=False: 支持非张量输出 + 正确保留 autocast 状态;
++                    # depth_head 的参数虽不在入参里, 其梯度照常累积(标准用法)。
+                     depth, depth_conf = _torch_ckpt.checkpoint(
+-                        _run_depth_head, images, *aggregated_tokens_list,
++                        _run_depth_head, images, *_depth_tokens,
+                         use_reentrant=False,
+                     )
+                 else:
+                     depth, depth_conf = self.depth_head(
+-                        aggregated_tokens_list,
++                        tokens_for(self.depth_head),
+                         images=images,
+                         patch_start_idx=patch_start_idx,
++                        frames_chunk_size=_dense_frames_chunk_size,
+                     )
+                 predictions["depth"] = depth
+                 predictions["depth_conf"] = depth_conf
+ 
+-            
++                # ★ Stage-2: 冻结深度参照, 给锚定正则 ‖depth - depth_frozen‖ 用。
++                #   仅当训练脚本注入了 self._depth_head_frozen 且在 training 时才算
++                #   (eval / 未解冻深度时零成本)。frozen 输出在 no_grad 下, 天然 detach。
+                 _dhf = getattr(self, '_depth_head_frozen', None)
+                 if _dhf is not None and self.training:
+                     with torch.no_grad():
+-                        _agg_det = [t.detach() for t in aggregated_tokens_list]
++                        _agg_det = tokens_for(_dhf, detach=True)
+                         depth_frozen, _ = _dhf(
+                             _agg_det, images=images.detach(),
+                             patch_start_idx=patch_start_idx,
++                            frames_chunk_size=_dense_frames_chunk_size,
+                         )
+                     predictions["depth_frozen"] = depth_frozen
+ 
+             if self.point_head is not None:
+                 pts3d, pts3d_conf = self.point_head(
+-                    aggregated_tokens_list,
++                    tokens_for(self.point_head),
+                     images=images,
+                     patch_start_idx=patch_start_idx,
++                    frames_chunk_size=_dense_frames_chunk_size,
+                 )
+                 predictions["world_points"] = pts3d
+                 predictions["world_points_conf"] = pts3d_conf
+ 
+             # ============================================================
+-            # GaussianHead branch
++            # GaussianHead — ★ v16 关键改动 ★
+             # ============================================================
+             if self.gaussian_head is not None and self.dpt_feature_head is not None:
+-                _agg_tokens_for_feat = [t.detach() for t in aggregated_tokens_list]
+-                dpt_feats = self.dpt_feature_head(
+-                    _agg_tokens_for_feat,
+-                    images=images.detach(),
+-                    patch_start_idx=patch_start_idx,
++                # ★ v16: 给特征头的 tokens 先 detach → aggregator(backbone) 永远不收梯度,
++                #   无论 backbone 是否冻结都安全。
++                # The default remains detached so legacy VGGT-G training keeps
++                # its original memory/gradient contract.  Feature-fusion
++                # experiments may explicitly allow gradients into injected
++                # token residuals while the aggregator itself stays frozen.
++                _detach_dpt_tokens = not getattr(
++                    self, "_allow_dpt_token_grad", False
+                 )
++                _agg_tokens_for_feat = tokens_for(
++                    self.dpt_feature_head, detach=_detach_dpt_tokens
++                )
++                dpt_dtype = next(self.dpt_feature_head.parameters()).dtype
++                gaussian_dtype = next(self.gaussian_head.parameters()).dtype
+ 
+-
++                # ★★★ xyz_base 来源决策(支持环境变量切换, 同 v15.1)★★★
+                 _xyz_src = os.environ.get(
+                     'VGGT_XYZ_BASE_SOURCE', 'depth_unproject'
+                 ).strip().lower()
+@@ -255,7 +316,12 @@ class VGGT(nn.Module, PyTorchModelHubMixin):
+                             device=images.device, dtype=images.dtype,
+                         )
+ 
+-         
++                # ─────────────────────────────────────────────────────────
++                # ★ v16 改动核心:
++                #   - dpt_feats 不再 .detach() → render loss 可训 dpt_feature_head
++                #   - xyz_base 是否 detach 由 model._release_depth 控制(延迟解冻)
++                #   - input_images 仍 .detach()
++                # ─────────────────────────────────────────────────────────
+                 _release_depth = getattr(self, '_release_depth', False)
+                 _xyz_for_gh = xyz_base if _release_depth else xyz_base.detach()
+ 
+@@ -264,19 +330,76 @@ class VGGT(nn.Module, PyTorchModelHubMixin):
+                     _dep_train = (self.depth_head is not None
+                                   and any(p.requires_grad for p in self.depth_head.parameters()))
+                     print(
+-                        f"[VGGT] dpt_feats gradient path ON; dpt_feature_head "
+-                        f"{'trainable' if _trainable else 'frozen'}; depth_head "
+-                        f"{'trainable' if _dep_train else 'frozen'}; "
+-                        f"xyz_base released={_release_depth}",
++                        f"[VGGT] dpt_feats 梯度通路已开 (v16); dpt_feature_head "
++                        f"{'可训练' if _trainable else '冻结'}; depth_head "
++                        f"{'可训练(Stage-2)' if _dep_train else '冻结'}; "
++                        f"xyz_base 解冻={_release_depth}",
+                         flush=True,
+                     )
+                     self._feat_grad_logged = True
+ 
+-                gaussians = self.gaussian_head(
+-                    dpt_feats,
+-                    _xyz_for_gh,
+-                    input_images=images.detach(),
+-                )
++                if _dense_frames_chunk_size < S:
++                    # Do not materialise [B,S,256,H,W] for all views.  Produce
++                    # one compact Gaussian chunk at a time instead.  DPTHead,
++                    # GaussianHead and GroupNorm are view-independent, so this
++                    # is numerically equivalent to the unchunked forward.
++                    gaussian_chunks = []
++                    color_delta_weighted_sum = 0.0
++                    color_delta_frames = 0
++                    for frames_start in range(0, S, _dense_frames_chunk_size):
++                        frames_end = min(
++                            frames_start + _dense_frames_chunk_size, S
++                        )
++                        token_chunk = [
++                            token[:, frames_start:frames_end]
++                            for token in _agg_tokens_for_feat
++                        ]
++                        image_chunk = images[:, frames_start:frames_end]
++                        dpt_chunk = self.dpt_feature_head(
++                            token_chunk,
++                            images=image_chunk.detach().to(dtype=dpt_dtype),
++                            patch_start_idx=patch_start_idx,
++                            frames_chunk_size=_dense_frames_chunk_size,
++                        ).to(dtype=gaussian_dtype)
++                        gaussian_chunk = self.gaussian_head(
++                            dpt_chunk,
++                            _xyz_for_gh[:, frames_start:frames_end].to(
++                                dtype=gaussian_dtype
++                            ),
++                            input_images=image_chunk.detach().to(
++                                dtype=gaussian_dtype
++                            ),
++                        )
++                        chunk_frames = frames_end - frames_start
++                        color_delta_weighted_sum += (
++                            float(gaussian_chunk.get("color_delta_norm", 0.0))
++                            * chunk_frames
++                        )
++                        color_delta_frames += chunk_frames
++                        gaussian_chunks.append(gaussian_chunk)
++                        del dpt_chunk
++
++                    gaussians = {
++                        key: torch.cat(
++                            [chunk[key] for chunk in gaussian_chunks], dim=1
++                        )
++                        for key in ("xyz", "rotation", "scale", "opacity", "color")
++                    }
++                    gaussians["color_delta_norm"] = (
++                        color_delta_weighted_sum / max(color_delta_frames, 1)
++                    )
++                else:
++                    dpt_feats = self.dpt_feature_head(
++                        _agg_tokens_for_feat,
++                        images=images.detach().to(dtype=dpt_dtype),
++                        patch_start_idx=patch_start_idx,
++                        frames_chunk_size=_dense_frames_chunk_size,
++                    ).to(dtype=gaussian_dtype)
++                    gaussians = self.gaussian_head(
++                        dpt_feats,                       # ★ v16: 不再 .detach()
++                        _xyz_for_gh.to(dtype=gaussian_dtype),  # ★ Stage-2: _release_depth=True 时不 detach
++                        input_images=images.detach().to(dtype=gaussian_dtype),
++                    )
+                 predictions["gaussians"] = gaussians
+ 
+         if self.track_head is not None and query_points is not None:
+@@ -293,4 +416,4 @@ class VGGT(nn.Module, PyTorchModelHubMixin):
+         if not self.training:
+             predictions["images"] = images
+ 
+-        return predictions
+\ No newline at end of file
++        return predictions
+diff --git a/vggt/utils/gs_optimizer.py b/vggt/utils/gs_optimizer.py
+index f660b18..123d0d4 100644
+--- a/vggt/utils/gs_optimizer.py
++++ b/vggt/utils/gs_optimizer.py
+@@ -1,3 +1,16 @@
++# vggt/utils/gs_optimizer.py  — v7
++# 用VGGT预测的点云和相机参数，初始化并优化标准3DGS，得到GT Gaussians
++# 依赖: gsplat (pip install gsplat)
++#
++# ============================================================
++# v7 改动摘要（相对 v6）：
++#   ★ [核心] 新增 optimize_gaussians_multiview()
++#     - 接受多组 (gt_image, extrinsics, intrinsics)
++#     - 每步对所有视角渲染并求平均 loss
++#     - 支持 views_per_step 参数控制每步采样视角数（节省显存）
++#     - 日志输出各视角 PSNR
++#   其余代码与 v6 完全一致
++# ============================================================
+ 
+ import os
+ import math
+@@ -11,7 +24,7 @@ import torch.nn.functional as F
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Visualization helpers
++# 可视化工具函数（与 v6 完全一致）
+ # ---------------------------------------------------------------------------
+ 
+ def _tensor_to_uint8(img: torch.Tensor) -> "np.ndarray":
+@@ -25,7 +38,7 @@ def save_image(img_tensor: torch.Tensor, path: str) -> None:
+         from PIL import Image
+         import numpy as np
+     except ImportError:
+-        raise ImportError("Pillow required: pip install Pillow")
++        raise ImportError("请安装Pillow: pip install Pillow")
+     arr = _tensor_to_uint8(img_tensor)
+     Image.fromarray(arr).save(path)
+ 
+@@ -40,7 +53,7 @@ def save_comparison(
+         from PIL import Image, ImageDraw, ImageFont
+         import numpy as np
+     except ImportError:
+-        raise ImportError("Pillow required: pip install Pillow")
++        raise ImportError("请安装Pillow: pip install Pillow")
+     n = len(images)
+     arrays = [_tensor_to_uint8(img) for img in images]
+     H, W = arrays[0].shape[:2]
+@@ -71,7 +84,7 @@ def _compute_psnr(pred: torch.Tensor, gt: torch.Tensor) -> float:
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Differentiable Gaussian rasterization
++# 可微分高斯渲染（与 v6 完全一致）
+ # ---------------------------------------------------------------------------
+ 
+ def render_gaussians(
+@@ -88,7 +101,7 @@ def render_gaussians(
+     try:
+         from gsplat import rasterization
+     except ImportError:
+-        raise ImportError("gsplat not installed: pip install gsplat")
++        raise ImportError("gsplat未安装，请运行: pip install gsplat")
+     device = xyz.device
+     R = extrinsics[:3, :3]
+     t = extrinsics[:3, 3]
+@@ -122,7 +135,7 @@ def render_gaussians(
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Adaptive scale init from KNN nearest-neighbour distance
++# ★ 自适应 scale 初始化：基于 KNN 最近邻距离（与 v6 一致）
+ # ---------------------------------------------------------------------------
+ 
+ def _estimate_initial_scale(xyz: torch.Tensor, k: int = 4) -> torch.Tensor:
+@@ -161,7 +174,7 @@ def _estimate_initial_scale(xyz: torch.Tensor, k: int = 4) -> torch.Tensor:
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Optimizable standard-3DGS parameter set
++# 标准3DGS可优化参数集合（与 v6 完全一致）
+ # ---------------------------------------------------------------------------
+ 
+ class StandardGaussians(nn.Module):
+@@ -232,7 +245,7 @@ class StandardGaussians(nn.Module):
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Opacity binarization regularizer
++# Opacity 二值化正则（与 v6 一致）
+ # ---------------------------------------------------------------------------
+ 
+ def opacity_binary_regularization(opacity: torch.Tensor) -> torch.Tensor:
+@@ -243,7 +256,7 @@ def opacity_binary_regularization(opacity: torch.Tensor) -> torch.Tensor:
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Single-view optimization
++# 单视角优化函数（与 v6 完全一致）
+ # ---------------------------------------------------------------------------
+ 
+ def optimize_gaussians(
+@@ -266,17 +279,17 @@ def optimize_gaussians(
+     vis_interval: int = 500,
+     vis_prefix: str = "",
+ ) -> Dict[str, torch.Tensor]:
+-    """Single-view reference Gaussian optimization."""
++    """单视角GT Gaussian优化（与 v6 完全一致）。"""
+     device = init_xyz.device
+     gs = StandardGaussians(init_xyz, init_color, adaptive_scale=True).to(device)
+     gt = gt_image.to(device).float()
+ 
+     if verbose:
+-        print(f"  [3DGS] init points: {init_xyz.shape[0]}")
++        print(f"  [3DGS v6] 初始点数: {init_xyz.shape[0]}")
+         opa_init = gs.opacity.mean().item()
+-        print(f"  [3DGS] init opacity mean: {opa_init:.4f}")
++        print(f"  [3DGS v6] 初始 opacity mean: {opa_init:.4f}")
+         scale_init = gs.scale.mean().item()
+-        print(f"  [3DGS] init scale mean: {scale_init:.6f}")
++        print(f"  [3DGS v6] 初始 scale mean: {scale_init:.6f}")
+ 
+     do_vis = vis_dir is not None
+     if do_vis:
+@@ -344,7 +357,7 @@ def optimize_gaussians(
+                 extrinsics=extrinsics, intrinsics=intrinsics, H=H, W=W,
+             )
+         except Exception as e:
+-            raise RuntimeError(f"render failed (step {i}): {e}")
++            raise RuntimeError(f"渲染失败（第{i}步）: {e}")
+ 
+         loss_l1   = F.l1_loss(rendered, gt)
+         loss_ssim = 1.0 - ssim(rendered.unsqueeze(0), gt.unsqueeze(0))
+@@ -381,8 +394,8 @@ def optimize_gaussians(
+                 for _ in range(i + 1):
+                     scheduler.step()
+                 if verbose:
+-                    print(f"  [3DGS] iter {i}: pruned {n_pruned} low-opacity points, "
+-                          f"remaining {gs.xyz.shape[0]}")
++                    print(f"  [3DGS v6] iter {i}: 修剪 {n_pruned} 个低opacity点，"
++                          f"剩余 {gs.xyz.shape[0]}")
+ 
+         if verbose and (i % 500 == 0 or i == num_iters - 1):
+             with torch.no_grad():
+@@ -393,7 +406,7 @@ def optimize_gaussians(
+                 opa_low  = (opa < 0.1).float().mean().item()
+                 opa_high = (opa > 0.9).float().mean().item()
+             print(
+-                f"  [3DGS] iter {i:5d}/{num_iters} | "
++                f"  [3DGS v6] iter {i:5d}/{num_iters} | "
+                 f"loss={loss_val:.4f} PSNR={psnr:.2f}dB | "
+                 f"opa: mean={opa_mean:.3f} std={opa_std:.3f} "
+                 f"<0.1={opa_low:.1%} >0.9={opa_high:.1%} | "
+@@ -410,7 +423,7 @@ def optimize_gaussians(
+ 
+         if no_improve >= patience:
+             if verbose:
+-                print(f"  [3DGS] early stop at step {i} (no improvement for {patience} steps)")
++                print(f"  [3DGS v6] 早停于第 {i} 步（连续{patience}步无改善）")
+             break
+ 
+     final_state = best_state if best_state is not None else {
+@@ -419,13 +432,13 @@ def optimize_gaussians(
+ 
+     if verbose:
+         opa = final_state['opacity']
+-        print(f"\n  [3DGS] === final opacity distribution ===")
++        print(f"\n  [3DGS v6] === 最终 opacity 分布 ===")
+         print(f"    mean={opa.mean().item():.4f}  std={opa.std().item():.4f}")
+         print(f"    <0.1: {(opa < 0.1).float().mean().item():.1%}")
+         print(f"    0.1~0.5: {((opa >= 0.1) & (opa < 0.5)).float().mean().item():.1%}")
+         print(f"    0.5~0.9: {((opa >= 0.5) & (opa < 0.9)).float().mean().item():.1%}")
+         print(f"    >0.9: {(opa > 0.9).float().mean().item():.1%}")
+-        print(f"    final points: {opa.shape[0]}")
++        print(f"    最终点数: {opa.shape[0]}")
+ 
+     if do_vis:
+         with torch.no_grad():
+@@ -446,21 +459,21 @@ def optimize_gaussians(
+                                 psnr_values=cmp_psnrs)
+             except Exception as e:
+                 if verbose:
+-                    print(f"  [vis] final render save failed: {e}")
++                    print(f"  [vis] 最终渲染保存失败: {e}")
+ 
+     return final_state
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Multi-view joint optimization
++# ★★★ v7 新增：多视角联合优化 GT Gaussians
+ # ---------------------------------------------------------------------------
+ 
+ def optimize_gaussians_multiview(
+     init_xyz: torch.Tensor,
+     init_color: torch.Tensor,
+-    gt_images: List[torch.Tensor],          # multiple GT images [(3,H,W), ...]
+-    extrinsics_list: List[torch.Tensor],    # matching extrinsics [(4,4), ...]
+-    intrinsics_list: List[torch.Tensor],    # matching intrinsics [(3,3), ...]
++    gt_images: List[torch.Tensor],          # ★ 多张 GT 图像 [(3,H,W), ...]
++    extrinsics_list: List[torch.Tensor],    # ★ 对应的外参 [(4,4), ...]
++    intrinsics_list: List[torch.Tensor],    # ★ 对应的内参 [(3,3), ...]
+     H: int,
+     W: int,
+     num_iters: int = 5000,
+@@ -471,31 +484,40 @@ def optimize_gaussians_multiview(
+     binary_warmup: int = 500,
+     prune_interval: int = 1000,
+     prune_threshold: float = 0.01,
+-    views_per_step: int = 0,    # views sampled per step, 0 = all
++    views_per_step: int = 0,    # ★ 每步采样视角数, 0=全部
+ ) -> Dict[str, torch.Tensor]:
+-    """Multi-view joint reference Gaussian optimization.
+-
+-    Differences from the single-view version:
+-      - each step renders multiple views and averages the loss
+-      - views_per_step > 0 randomly samples a subset of views (saves memory)
+-      - early stopping is based on the average render loss over views
+-      - no visualization (kept simple; not needed for precompute)
++    """
++    ★ v7 新增: 多视角联合优化 GT Gaussians。
++
++    与单视角版本的区别：
++      - 每一步对多个视角渲染，loss 取平均
++      - views_per_step > 0 时随机采样视角子集（节省显存）
++      - 早停基于所有视角的平均渲染 loss
++      - 不支持可视化（简化实现，预计算阶段不需要）
++
++    Args:
++        init_xyz:          (N, 3) 初始点云坐标
++        init_color:        (N, 3) 初始颜色 [0,1]
++        gt_images:         List of (3, H, W) GT图像 [0,1]
++        extrinsics_list:   List of (4, 4) 相机外参
++        intrinsics_list:   List of (3, 3) 相机内参
++        views_per_step:    每步采样视角数，0=使用全部视角
+     """
+     device = init_xyz.device
+     S = len(gt_images)
+     assert S == len(extrinsics_list) == len(intrinsics_list), \
+-        f"view count mismatch: {S} images, {len(extrinsics_list)} ext, {len(intrinsics_list)} itr"
++        f"视角数不一致: {S} images, {len(extrinsics_list)} ext, {len(intrinsics_list)} itr"
+ 
+     gs = StandardGaussians(init_xyz, init_color, adaptive_scale=True).to(device)
+ 
+-    # move all GT to device
++    # 确保所有 GT 在 device 上
+     gts = [img.to(device).float() for img in gt_images]
+     exts = [e.to(device).float() for e in extrinsics_list]
+     itrs = [i.to(device).float() for i in intrinsics_list]
+ 
+     if verbose:
+-        print(f"  [3DGS MV] init points: {init_xyz.shape[0]}, views: {S}")
+-        print(f"  [3DGS MV] views_per_step: {'all' if views_per_step <= 0 else views_per_step}")
++        print(f"  [3DGS v7 MV] 初始点数: {init_xyz.shape[0]}, 视角数: {S}")
++        print(f"  [3DGS v7 MV] views_per_step: {'全部' if views_per_step <= 0 else views_per_step}")
+ 
+     def _build_optimizer():
+         return torch.optim.Adam([
+@@ -529,7 +551,7 @@ def optimize_gaussians_multiview(
+ 
+         params = gs.get_gaussians_dict()
+ 
+-        # ---- select views used this step ----
++        # ---- 选择本步使用的视角 ----
+         if use_all:
+             view_indices = list(range(S))
+         else:
+@@ -548,7 +570,7 @@ def optimize_gaussians_multiview(
+                     extrinsics=exts[vi], intrinsics=itrs[vi], H=H, W=W,
+                 )
+             except Exception as e:
+-                raise RuntimeError(f"render failed (step {i}, view {vi}): {e}")
++                raise RuntimeError(f"渲染失败（第{i}步, view{vi}）: {e}")
+ 
+             total_l1 += F.l1_loss(rendered, gts[vi])
+             total_ssim_loss += 1.0 - ssim(rendered.unsqueeze(0), gts[vi].unsqueeze(0))
+@@ -556,7 +578,7 @@ def optimize_gaussians_multiview(
+         avg_l1 = total_l1 / n_views
+         avg_ssim_loss = total_ssim_loss / n_views
+ 
+-        # binarization regularizer
++        # 二值化正则
+         if i < binary_warmup:
+             w_binary = 0.0
+         else:
+@@ -571,7 +593,7 @@ def optimize_gaussians_multiview(
+         optimizer.step()
+         scheduler.step()
+ 
+-        # ---- early stopping ----
++        # ---- 早停 ----
+         render_loss_val = (0.8 * avg_l1 + 0.2 * avg_ssim_loss).item()
+         if render_loss_val < best_loss - 1e-5:
+             best_loss  = render_loss_val
+@@ -580,7 +602,7 @@ def optimize_gaussians_multiview(
+         else:
+             no_improve += 1
+ 
+-        # ---- pruning ----
++        # ---- 修剪 ----
+         if (i > 0) and (i % prune_interval == 0) and (i < num_iters - 500):
+             n_pruned = gs.prune_low_opacity(prune_threshold)
+             if n_pruned > 0:
+@@ -589,13 +611,13 @@ def optimize_gaussians_multiview(
+                 for _ in range(i + 1):
+                     scheduler.step()
+                 if verbose:
+-                    print(f"  [3DGS MV] iter {i}: pruned {n_pruned} points, "
+-                          f"remaining {gs.xyz.shape[0]}")
++                    print(f"  [3DGS v7 MV] iter {i}: 修剪 {n_pruned} 点，"
++                          f"剩余 {gs.xyz.shape[0]}")
+ 
+-        # ---- logging ----
++        # ---- 日志 ----
+         if verbose and (i % 500 == 0 or i == num_iters - 1):
+             with torch.no_grad():
+-                # PSNR over all views
++                # 计算所有视角的 PSNR
+                 psnrs = []
+                 for vi in range(S):
+                     r = render_gaussians(
+@@ -609,7 +631,7 @@ def optimize_gaussians_multiview(
+                 opa = params['opacity'].detach()
+             psnr_strs = [f"v{j}={p:.1f}" for j, p in enumerate(psnrs)]
+             print(
+-                f"  [3DGS MV] iter {i:5d}/{num_iters} | "
++                f"  [3DGS v7 MV] iter {i:5d}/{num_iters} | "
+                 f"loss={loss.item():.4f} avgPSNR={avg_psnr:.2f}dB "
+                 f"[{' '.join(psnr_strs)}] | "
+                 f"opa: mean={opa.mean().item():.3f} std={opa.std().item():.3f} | "
+@@ -618,7 +640,7 @@ def optimize_gaussians_multiview(
+ 
+         if no_improve >= patience:
+             if verbose:
+-                print(f"  [3DGS MV] early stop at step {i}")
++                print(f"  [3DGS v7 MV] 早停于第 {i} 步")
+             break
+ 
+     final_state = best_state if best_state is not None else {
+@@ -627,17 +649,17 @@ def optimize_gaussians_multiview(
+ 
+     if verbose:
+         opa = final_state['opacity']
+-        print(f"\n  [3DGS MV] === final opacity distribution ===")
++        print(f"\n  [3DGS v7 MV] === 最终 opacity 分布 ===")
+         print(f"    mean={opa.mean().item():.4f}  std={opa.std().item():.4f}")
+         print(f"    <0.1: {(opa < 0.1).float().mean().item():.1%}")
+         print(f"    >0.9: {(opa > 0.9).float().mean().item():.1%}")
+-        print(f"    final points: {opa.shape[0]}")
++        print(f"    最终点数: {opa.shape[0]}")
+ 
+     return final_state
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Simple SSIM
++# 简易SSIM（与 v6 完全一致）
+ # ---------------------------------------------------------------------------
+ 
+ def ssim(pred: torch.Tensor, gt: torch.Tensor, window_size: int = 11) -> torch.Tensor:

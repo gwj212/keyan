@@ -1,0 +1,48 @@
+{
+  "base_config": "vggt_complete_gs300_joint_camera_v14.json",
+  "stage_name": "uco3d_vggt_complete_gs300_preserve_dense_v14_1",
+  "protocol_name": "uco3d_vggt_complete_gs_reconstruction_proposal_unified_v14_1",
+  "seed": 20261128,
+  "train_scenes": 300,
+  "validation_scenes": 30,
+  "steps": 12000,
+  "checkpoint_every": 250,
+
+  "base_budget_per_view": 32768,
+  "base_budget_per_view_by_k": {
+    "1": 98304,
+    "2": 98304,
+    "4": 65536,
+    "8": 32768
+  },
+  "render_long_side": 256,
+  "validation_render_long_side": 336,
+
+  "force_exact_visible_output": true,
+  "train_visible_anchor_gradients": false,
+  "visible_anchor_appearance_only": true,
+  "visible_identity_weight": 0.10,
+  "input_anchor_preservation_weight": 1.0,
+
+  "train_dpt_feature_head": false,
+  "train_gaussian_head": false,
+  "train_depth_head": false,
+  "dense_head_frames_chunk_size": 1,
+  "train_vggt_top_blocks": 0,
+  "train_camera_head": true,
+  "camera_trainable_prefixes": ["pose_branch"],
+  "camera_learning_rate": 0.00000005,
+  "vggt_camera_unfreeze_step": 4000,
+  "structure_camera_loss_weight": 0.0,
+  "camera_loss_weight": 0.05,
+
+  "loss_scale_by_k": {
+    "1": 0.50,
+    "2": 0.80,
+    "4": 1.00,
+    "8": 1.00
+  },
+  "maximum_update_gradient_norm": 250.0,
+
+  "protocol_note": "V14.1 reconstruction-preserving architecture gate. Pure VGGT reconstruction, raw completion proposal and final unified output are evaluated separately. Visible Gaussians use an exact zero residual and a K-aware high-density budget; they condition the shared global latent but cannot be moved or recoloured. Only the native VGGT camera pose branch is fine-tuned after step 4000, with no second camera head. K-aware loss scaling addresses the v14 K=1 gradient-spike concentration. Training and adaptation use 300 training scenes and 30 sealed internal-validation scenes; blind/test access is prohibited."
+}

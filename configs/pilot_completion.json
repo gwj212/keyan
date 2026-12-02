@@ -1,0 +1,17 @@
+{
+  "name": "p0_frozen_stage2a_object_completion",
+  "seed": 20261102,
+  "train_scenes": 8,
+  "validation_scenes": 4,
+  "steps": 80,
+  "input_view_counts": [1, 2, 3, 4],
+  "query_count": 512,
+  "query_dim": 128,
+  "render_size": 128,
+  "learning_rate": 0.0003,
+  "observed_anchor": "hard",
+  "background_completion": false,
+  "stop_on_nonfinite": true,
+  "stop_on_observed_psnr_drop_db": 0.2,
+  "minimum_object_psnr_gain_db": 0.1
+}

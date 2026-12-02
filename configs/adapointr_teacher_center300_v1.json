@@ -1,0 +1,19 @@
+{
+  "stage_name": "uco3d_adapointr_teacher_center300_v1",
+  "seed": 20261126,
+  "condition_counts": [1, 2, 4, 8],
+  "maximum_steps": 3000,
+  "minimum_steps": 1500,
+  "validation_every": 250,
+  "checkpoint_every": 250,
+  "early_stop_patience": 6,
+  "early_stop_min_delta": 0.0001,
+  "batch_size": 2,
+  "learning_rate": 0.00001,
+  "minimum_learning_rate": 0.000001,
+  "warmup_steps": 100,
+  "weight_decay": 0.0005,
+  "gradient_clip": 1.0,
+  "denoise_weight": 1.0,
+  "protocol_note": "Official AdaPoinTr ShapeNet-55 weights are domain-adapted only on the fixed 300 uCO3D Teacher train scenes. Inputs are 2048 K-view-visible object centres for K=1/2/4/8; targets are 8192 complete Teacher object centres normalized in the visible-input frame. The fixed 30-scene internal split selects checkpoints. No blind/test access."
+}

@@ -1,0 +1,19 @@
+{
+  "name": "p0b_balanced_causal_completion",
+  "seed": 20261102,
+  "train_scenes": 16,
+  "validation_scenes": 8,
+  "steps": 32,
+  "input_view_counts": [1, 2, 3, 4],
+  "query_count": 2048,
+  "query_dim": 128,
+  "render_size": 128,
+  "learning_rate": 0.0003,
+  "observed_anchor": "hard",
+  "background_completion": false,
+  "centre_mode": "oracle_training_mask_P0_only",
+  "causal_completion_coverage": true,
+  "stop_on_nonfinite": true,
+  "stop_on_observed_psnr_drop_db": 0.2,
+  "minimum_object_psnr_gain_db": 0.1
+}

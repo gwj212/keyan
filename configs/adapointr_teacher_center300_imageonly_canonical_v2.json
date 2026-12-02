@@ -1,0 +1,23 @@
+{
+  "stage_name": "uco3d_adapointr_teacher_center300_imageonly_canonical_v2",
+  "seed": 20261127,
+  "condition_counts": [1, 2, 4, 8],
+  "visibility_mode": "real_camera_first_view_canonical",
+  "teacher_visibility_size": 160,
+  "visibility_retries": 8,
+  "cache_step_base": 930000,
+  "maximum_steps": 4000,
+  "minimum_steps": 2000,
+  "validation_every": 250,
+  "checkpoint_every": 250,
+  "early_stop_patience": 6,
+  "early_stop_min_delta": 0.00005,
+  "batch_size": 2,
+  "learning_rate": 0.00001,
+  "minimum_learning_rate": 0.000001,
+  "warmup_steps": 100,
+  "weight_decay": 0.0005,
+  "gradient_clip": 1.0,
+  "denoise_weight": 1.0,
+  "protocol_note": "Image-only deployment contract. Training-only uCO3D cameras are used solely to label Teacher visibility and rotate supervision into first-input-camera axes. Partial and complete point sets are then centered and scaled using partial-input statistics; neither camera matrices nor metric scale are network inputs. The fixed 300/30 internal protocol is used and blind/test is never accessed."
+}
